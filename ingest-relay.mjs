@@ -18,6 +18,8 @@
 //   RPC_URL              default: https://rpc.mainnet.chain.robinhood.com
 //   MAX_CHUNKS           default: 50 — caps how many <=6000-block chunks one run relays.
 //   PACE_MS              default: 250 — pause between consecutive chain (RPC_URL) calls.
+//   BACKFILL_MAX_CHUNKS  default: 10 — chunks the backfill lane may relay in one run (see backfillLane);
+//                        the lane runs only once the main loop reports upToDate.
 //
 // --tick: once the main relay loop finishes NORMALLY (upToDate, noCursor, or MAX_CHUNKS
 // reached — never after an abandoned/failed run, see main()'s doc comment), also POST /__tick
@@ -49,6 +51,7 @@ const TOKEN = process.env.DEBUG_TRIGGER_TOKEN;
 export const RPC_URL = process.env.RPC_URL || 'https://rpc.mainnet.chain.robinhood.com';
 const MAX_CHUNKS = process.env.MAX_CHUNKS ? Number(process.env.MAX_CHUNKS) : 50;
 const PACE_MS = process.env.PACE_MS ? Number(process.env.PACE_MS) : 250;
+const BACKFILL_MAX_CHUNKS = process.env.BACKFILL_MAX_CHUNKS ? Number(process.env.BACKFILL_MAX_CHUNKS) : 10;
 
 /**
  * WAF on GitHub Actions runners: RH RPC intermittently serves a
@@ -312,8 +315,12 @@ async function fetchChunkOnce(next) {
  * Returns `next` alongside `logs`/`toBlockHash` because a halving retry fetches a DIFFERENT range
  * than the one passed in — the caller (`relayLoop`) must POST the range that was ACTUALLY
  * fetched, never the original request.
+ *
+ * `nextPath` is the route `next` came from, `/__ingest/next` or the backfill lane's
+ * `/__backfill/next`: the retry must ask the same route, or a backfill chunk would be replaced by the
+ * live cursor's range. An `idle` answer from the lane counts as nothing left, like `upToDate`.
  */
-export async function fetchChunk(next) {
+export async function fetchChunk(next, nextPath = '/__ingest/next') {
   try {
     const result = await fetchChunkOnce(next);
     return { ...result, next };
@@ -328,11 +335,11 @@ export async function fetchChunk(next) {
       `[ingest-relay] deterministic "too many logs" error on range [${next.fromBlock}, ${next.toBlock}] ` +
         `(${e.message}) — retrying once with max_blocks=${halved}\n`
     );
-    const { status, body: retryNext } = await callWorker(`/__ingest/next?max_blocks=${halved}`);
+    const { status, body: retryNext } = await callWorker(`${nextPath}?max_blocks=${halved}`);
     if (status !== 200) {
-      throw new Error(`GET /__ingest/next?max_blocks=${halved} (too-many-logs retry) returned ${status}: ${JSON.stringify(retryNext)}`);
+      throw new Error(`GET ${nextPath}?max_blocks=${halved} (too-many-logs retry) returned ${status}: ${JSON.stringify(retryNext)}`);
     }
-    if (retryNext.noCursor || retryNext.upToDate) {
+    if (retryNext.noCursor || retryNext.upToDate || retryNext.idle) {
       // The cursor moved out from under us between the two GETs (a concurrent tick) — nothing
       // useful left to retry against; surface the ORIGINAL error so this chunk's failure
       // semantics (hard-fail on a deterministic error) still apply, rather than silently
@@ -342,6 +349,66 @@ export async function fetchChunk(next) {
 
     const retryResult = await fetchChunkOnce(retryNext); // an uncaught failure here IS the hard failure -- no further retry
     return { ...retryResult, next: retryNext };
+  }
+}
+
+/**
+ * The backfill lane (collector/src/history-backfill.ts): loads the history of tokens that joined the
+ * registry after their first mint. GET `/__backfill/next` says which token and range to fetch (the
+ * same shape as `/__ingest/next`, so `fetchChunk` runs it, its retry asking the lane's own route),
+ * POST `/__backfill` writes it. A 409 stale re-asks; a 400 carrying `retryMaxBlocks` (too many logs
+ * for one write) re-asks with that span for the rest of the run.
+ *
+ * It never throws. A stalled backfill is the worker's to report (a `backfill_stalled` alert after
+ * 6 h), while a red relay run would page about the live cursor, which is fine when the lane runs at
+ * all (main() starts it only after the main loop reported upToDate). So every stop, including a
+ * worker without the routes (404) and any RPC or worker failure, is a returned reason.
+ */
+export async function backfillLane(maxChunks) {
+  let chunksSent = 0;
+  let inserted = 0;
+  let maxBlocks = null;
+  const stop = (reason) => ({ chunksSent, inserted, stop: reason });
+  try {
+    for (let i = 0; i < maxChunks; i++) {
+      const nextPath = maxBlocks ? `/__backfill/next?max_blocks=${maxBlocks}` : '/__backfill/next';
+      const { status, body: next } = await callWorker(nextPath);
+      if (status === 404) return stop('the worker has no backfill lane (404)');
+      if (status !== 200) return stop(`GET ${nextPath} returned ${status}: ${JSON.stringify(next)}`);
+      if (next.idle) return stop(`idle: ${next.reason}`);
+
+      let fetched;
+      try {
+        fetched = await fetchChunk(next, '/__backfill/next');
+      } catch (e) {
+        return stop(`RPC: ${e instanceof Error ? e.message : String(e)}`);
+      }
+      const { logs, next: actualNext } = fetched;
+      const { status: postStatus, body: posted } = await callWorker('/__backfill', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ tokenId: actualNext.tokenId, fromBlock: actualNext.fromBlock, toBlock: actualNext.toBlock, logs }),
+      });
+      if (postStatus === 409 && posted.stale) continue;
+      if (postStatus === 400 && posted.retryMaxBlocks) {
+        maxBlocks = posted.retryMaxBlocks;
+        continue;
+      }
+      // The worker refuses an oversized body before it reads the range, so the lane halves its own.
+      if (postStatus === 400 && posted.error === 'body too large') {
+        const span = BigInt(actualNext.toBlock) - BigInt(actualNext.fromBlock) + 1n;
+        if (span > 1n) {
+          maxBlocks = (span / 2n).toString();
+          continue;
+        }
+      }
+      if (postStatus !== 200) return stop(`POST /__backfill returned ${postStatus}: ${JSON.stringify(posted)}`);
+      chunksSent += 1;
+      inserted += posted.inserted ?? 0;
+    }
+    return stop(`chunk limit (${maxChunks}) reached`);
+  } catch (e) {
+    return stop(`worker: ${e instanceof Error ? e.message : String(e)}`);
   }
 }
 
@@ -370,12 +437,20 @@ async function main() {
   let totalInserted = 0;
   let lastCursor = null;
   let finalMessage = null;
+  let caughtUp = false;
 
   try {
     await relayLoop();
   } catch (e) {
     if (!e.chainSoftFail) throw e;
     finalMessage = `soft-fail (chain RPC): ${e.message} — next scheduled run retries`;
+  }
+
+  // History of tokens new to the registry, only once live ingest is up to date (never after a
+  // soft-fail or a run that hit MAX_CHUNKS): live data first. The lane never throws.
+  if (caughtUp) {
+    const lane = await backfillLane(BACKFILL_MAX_CHUNKS);
+    process.stdout.write(`[ingest-relay] backfill: chunks sent=${lane.chunksSent} events inserted=${lane.inserted} stop: ${lane.stop}\n`);
   }
 
   if (DO_TICK) {
@@ -417,6 +492,7 @@ async function main() {
     if (next.upToDate) {
       lastCursor = next.cursor;
       finalMessage = `up to date at cursor ${next.cursor} — nothing to relay`;
+      caughtUp = true;
       break;
     }
 
