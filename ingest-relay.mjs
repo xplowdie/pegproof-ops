@@ -129,11 +129,11 @@ async function pace() {
  * from a DETERMINISTIC one — the default for everything else a JSON-RPC error body can mean
  * (a malformed request, an unsupported method, or — the case this distinction exists for — a query
  * whose RANGE is simply too wide, e.g. "logs matched exceeds 10000"). A deterministic error
- * retried unchanged fails unchanged; only messages that look like a transient capacity/rate signal
- * get the transient classification.
+ * retried unchanged fails unchanged; only messages that look like a transient capacity/rate signal,
+ * or like a gateway that could not reach its own backend, get the transient classification.
  */
 export function isTransientRpcErrorMessage(message) {
-  return /rate.?limit|too many requests|capacit(y|ies)|overloaded|temporarily unavailable|try again/i.test(message ?? '');
+  return /rate.?limit|too many requests|capacit(y|ies)|overloaded|temporarily unavailable|try again|failed to call backend/i.test(message ?? '');
 }
 
 /**
